@@ -247,6 +247,22 @@
           "local_protocol": "LAN protocol",
           "enable_test_controls": "LAN controls and HA planner (disable for read-only operation)"
         }
+      },
+      "local_options": {
+        "title": "AmperePoint Local settings",
+        "menu_options": {
+          "local_connection": "Connection to the charger",
+          "local_tariff": "Energy tariff and currency"
+        }
+      },
+      "local_tariff": {
+        "title": "Energy tariff",
+        "description": "Session cost = session energy × tariff. A dynamic tariff entity (sensor or input_number) replaces the fixed tariff while it reports a number; the whole session is priced at the current tariff. Saving does not contact the charger.",
+        "data": {
+          "tariff_value": "Energy tariff",
+          "currency": "Currency",
+          "tariff_entity": "Dynamic tariff entity"
+        }
       }
     },
     "error": {
@@ -262,7 +278,8 @@
     },
     "abort": {
       "prime_profile_installed": "The Prime profile is installed. Restart Home Assistant. Then add the charger in Tuya Local using its device ID, IP, local key and protocol 3.5; select the Wallbox PRIME profile matching the device data (older profile names may differ). If the charger has a wrong profile, preserve its connection details and add its Tuya Local entry again. In AmperePoint, choose automatic setup for the detected charger. Run this installer again if a Tuya Local update removes the profile.",
-      "local_updated": "Connection settings tested and saved."
+      "local_updated": "Connection settings tested and saved.",
+      "local_tariff_updated": "Tariff saved."
     }
   },
   "entity": {

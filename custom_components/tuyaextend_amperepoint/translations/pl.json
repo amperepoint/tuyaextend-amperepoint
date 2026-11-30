@@ -247,6 +247,22 @@
           "local_protocol": "Protokół LAN",
           "enable_test_controls": "Sterowanie LAN i planer HA (wyłącz, aby używać tylko odczytu)"
         }
+      },
+      "local_options": {
+        "title": "Ustawienia AmperePoint Local",
+        "menu_options": {
+          "local_connection": "Połączenie z ładowarką",
+          "local_tariff": "Stawka energii i waluta"
+        }
+      },
+      "local_tariff": {
+        "title": "Stawka energii",
+        "description": "Koszt sesji = energia sesji × stawka. Encja dynamicznej stawki (sensor lub input_number), jeśli podaje liczbę, zastępuje stałą stawkę; cała sesja jest liczona po bieżącej stawce. Zapis nie łączy się z ładowarką.",
+        "data": {
+          "tariff_value": "Stawka energii",
+          "currency": "Waluta",
+          "tariff_entity": "Encja dynamicznej stawki"
+        }
       }
     },
     "error": {
@@ -262,7 +278,8 @@
     },
     "abort": {
       "prime_profile_installed": "Profil Prime jest zainstalowany. Uruchom ponownie Home Assistant. Następnie dodaj ładowarkę przez Tuya Local, podając jej ID, adres IP, local key i protokół 3.5; wybierz profil Wallbox PRIME pasujący do danych urządzenia (nazwa starszego profilu może się różnić). Jeżeli ładowarka ma błędny profil, zachowaj dane połączenia i dodaj jej wpis Tuya Local ponownie. W AmperePoint wybierz automatyczną konfigurację wykrytej ładowarki. Po aktualizacji Tuya Local użyj tego instalatora ponownie, jeśli profil zniknie.",
-      "local_updated": "Dane połączenia zostały sprawdzone i zapisane."
+      "local_updated": "Dane połączenia zostały sprawdzone i zapisane.",
+      "local_tariff_updated": "Stawka zapisana."
     }
   },
   "entity": {
