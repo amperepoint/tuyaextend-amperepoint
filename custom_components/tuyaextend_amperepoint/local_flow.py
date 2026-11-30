@@ -4,7 +4,8 @@ from __future__ import annotations
 import voluptuous as vol
 from homeassistant.helpers import selector, device_registry as dr
 
-from .const import DOMAIN, CONF_SOURCE_PHYSICAL_IDS
+from .const import (DOMAIN, CONF_SOURCE_PHYSICAL_IDS, CONF_CURRENCY, CONF_TARIFF_ENTITY,
+                    CONF_TARIFF_VALUE, DEFAULT_CURRENCY, DEFAULT_TARIFF_VALUE)
 from .local_source import (LOCAL_SOURCE, LOCAL_FIELDS, CONTROL_PROFILES,
                            LocalConnectionError, read_local, control_supported,
                            detected_control_profile, discover_device)
@@ -43,6 +44,25 @@ def local_schema(current=None, *, options=False):
     if options:
         fields[vol.Optional("enable_test_controls", default=current.get("local_control_profile") in CONTROL_PROFILES)] = bool
     return vol.Schema(fields)
+
+
+TARIFF_KEYS = (CONF_TARIFF_VALUE, CONF_CURRENCY, CONF_TARIFF_ENTITY)
+
+
+def tariff_schema(current=None):
+    """Session-cost settings; they never touch the charger, so no LAN read is needed."""
+    current = current or {}
+    entity = current.get(CONF_TARIFF_ENTITY)
+    # A suggested value, unlike a default, can be cleared in the form.
+    entity_marker = (vol.Optional(CONF_TARIFF_ENTITY, description={"suggested_value": entity})
+                     if entity else vol.Optional(CONF_TARIFF_ENTITY))
+    return vol.Schema({
+        vol.Required(CONF_TARIFF_VALUE, default=current.get(CONF_TARIFF_VALUE, DEFAULT_TARIFF_VALUE)):
+            vol.All(vol.Coerce(float), vol.Range(min=0)),
+        vol.Required(CONF_CURRENCY, default=current.get(CONF_CURRENCY, DEFAULT_CURRENCY)): str,
+        entity_marker: selector.EntitySelector(
+            selector.EntitySelectorConfig(domain=["sensor", "input_number"])),
+    })
 
 
 def cloud_candidates(hass):
@@ -172,6 +192,28 @@ class NativeLocalFlowMixin:
 
 
 class NativeLocalOptionsMixin:
+    async def async_step_local_options(self, user_input=None):
+        return self.async_show_menu(step_id="local_options",
+                                    menu_options=["local_connection", "local_tariff"])
+
+    async def async_step_local_tariff(self, user_input=None):
+        entry = self._config_entry
+        if user_input is not None:
+            data = {**entry.data,
+                    CONF_TARIFF_VALUE: float(user_input[CONF_TARIFF_VALUE]),
+                    CONF_CURRENCY: str(user_input[CONF_CURRENCY]).strip() or DEFAULT_CURRENCY}
+            if user_input.get(CONF_TARIFF_ENTITY):
+                data[CONF_TARIFF_ENTITY] = user_input[CONF_TARIFF_ENTITY]
+            else:
+                data.pop(CONF_TARIFF_ENTITY, None)
+            # LAN entries keep their settings in data; drop stale option copies.
+            options = {k: v for k, v in entry.options.items() if k not in TARIFF_KEYS}
+            self.hass.config_entries.async_update_entry(entry, data=data, options=options)
+            await self.hass.config_entries.async_reload(entry.entry_id)
+            return self.async_abort(reason="local_tariff_updated")
+        return self.async_show_form(step_id="local_tariff",
+                                    data_schema=tariff_schema({**entry.data, **entry.options}))
+
     async def async_step_local_connection(self, user_input=None):
         current = {**self._config_entry.data, **self._config_entry.options}
         errors = {}

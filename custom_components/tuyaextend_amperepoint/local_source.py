@@ -27,6 +27,7 @@ PRIVATE_DPS = {"112", "113"}  # Card/authentication data, not telemetry.
 # Firmware V11.22 (app panel 2.0) uses the split layout under its own product ID.
 V11_PRODUCT_IDS = {"skkg3zksmiibll2r"}
 V11_FIRMWARE = re.compile(r"\(V11\.22\.\d+\)F2\.0\.\d+")
+FIRMWARE_MAJOR = re.compile(r"\(V(\d+)\.")
 SNAPSHOT_DPS = ("102", "106", "109")
 SNAPSHOT_ATTEMPTS = 3
 
@@ -55,6 +56,29 @@ def as_mapping(value: Any) -> dict:
 def is_v11_firmware(dps: dict) -> bool:
     firmware = as_mapping(dps.get("106")).get("fv")
     return isinstance(firmware, str) and V11_FIRMWARE.match(firmware) is not None
+
+
+def firmware_version(value: Any) -> str | None:
+    """Firmware text from DP106 (mapping or JSON text) or a plain version string."""
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        value = as_mapping(value)
+    if isinstance(value, dict):
+        value = value.get("fv")
+    return value if isinstance(value, str) and value else None
+
+
+def session_duration_divisor(firmware: Any = None, product_id: Any = None) -> int:
+    """Divisor that turns the DP102 ``d`` field into seconds.
+
+    Tuya device logs (2026-11) of (V9.1.1)F1.4.2 and (V11.22.0)F2.0.3 show
+    ``d`` rising by about 600 per minute while charging, so it counts tenths
+    of a second; the session record of the same chargers keeps whole seconds.
+    Builds before V9 are unconfirmed, so their reading is left unchanged.
+    """
+    match = FIRMWARE_MAJOR.search(firmware_version(firmware) or "")
+    if match:
+        return 10 if int(match.group(1)) >= 9 else 1
+    return 10 if product_id in V11_PRODUCT_IDS else 1
 
 
 def validate_snapshot(response: Any, product_id: str | None = None) -> tuple[dict, str]:

@@ -162,8 +162,9 @@ class PrimeTelemetryDecodeTests(unittest.TestCase):
         self.assertIsNone(data["voltage_l2"])
         self.assertEqual(data["phase_count"], 1)
         self.assertEqual(data["cp_voltage_v"], 6.0)
-        self.assertEqual(data["session_duration_s"], 1340)
-        self.assertEqual(data["session_duration_min"], 22.3)
+        # (V9.1.0) reports DP102 "d" in tenths of a second: 1340 = 134 s.
+        self.assertEqual(data["session_duration_s"], 134)
+        self.assertEqual(data["session_duration_min"], 2.2)
         self.assertEqual(data["raw_dp"]["telemetry"], CHARGING_PAYLOAD)
 
 
@@ -210,7 +211,7 @@ class PrimeTelemetryFallbackTests(unittest.TestCase):
         self.assertEqual(result["temperature_c"], 36.0)
         self.assertEqual(result["voltage_l1"], 218.0)
         self.assertEqual(result["cp_voltage_v"], 6.0)
-        self.assertEqual(result["session_duration_min"], 22.3)
+        self.assertEqual(result["session_duration_min"], 2.2)
         self.assertEqual(result["raw_dp"]["telemetry"], CHARGING_PAYLOAD)
 
     def test_raw_view_labels_and_decodes_the_prime_datapoints(self) -> None:
@@ -231,7 +232,7 @@ class PrimeTelemetryFallbackTests(unittest.TestCase):
         self.assertIn("L1 218.0 V / 6.6 A / 1.40 kW", meaning)
         self.assertIn("36.0 C", meaning)
         self.assertIn("CP 6.0 V", meaning)
-        self.assertIn("22 min", meaning)
+        self.assertIn("2 min", meaning)
         self.assertIn("(V9.1.0)F1.4.1", metadata["device_information"]["meaning"])
 
     def test_packed_payload_is_listed_as_separate_rows(self) -> None:

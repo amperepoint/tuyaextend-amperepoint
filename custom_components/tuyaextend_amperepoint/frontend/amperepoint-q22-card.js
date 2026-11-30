@@ -1,4 +1,4 @@
-const AP_Q22_DASHBOARD_VERSION = "0.6.3";
+const AP_Q22_DASHBOARD_VERSION = "0.6.4";
 const AP_Q22_INTEGRATION_DOMAIN = "tuyaextend_amperepoint";
 const AP_Q22_HACS_PATH = "/hacs/repository?owner=amperepoint&repository=tuyaextend-amperepoint&category=integration";
 
@@ -1944,7 +1944,12 @@ class AmperePointQ22Card extends HTMLElement {
       technical: {pl: "Dodatkowe wartości techniczne", en: "Additional technical values"},
       other: {pl: "Pozostałe dane", en: "Additional data"},
     };
-    return `<section class="local-data" aria-label="${lang === "pl" ? "Wszystkie odczyty LAN" : "All LAN readings"}">${Object.entries(headings).map(([group, heading]) => {
+    const title = lang === "pl" ? "Wszystkie odczyty LAN" : "All LAN readings";
+    const hint = lang === "pl" ? "parametry z numerami DP" : "parameters with DP numbers";
+    // Collapsed by default like the raw DP view; data-render-key keeps it open across refreshes.
+    return `<details class="diagnostics local-data-details" data-render-key="local-data">
+      <summary><span>${this.icon("mdi:table-eye")} ${title}</span><small>${hint}</small></summary>
+      <section class="local-data" aria-label="${title}">${Object.entries(headings).map(([group, heading]) => {
       const selected = rows.filter((row) => row.group === group);
       if (!selected.length) return "";
       return `<div class="panel local-data-panel"><h3>${this.escape(local(heading))}</h3>
@@ -1961,7 +1966,8 @@ class AmperePointQ22Card extends HTMLElement {
           return `<tr><td>${this.escape(local(row.label))}</td><td><strong>${this.escape(value ?? "—")}${row.unit ? " " + this.escape(row.unit) : ""}</strong></td>
             <td><code>${this.escape(source)}</code></td></tr>`;
         }).join("")}</tbody></table></div></div>`;
-    }).join("")}</section>`;
+    }).join("")}</section>
+    </details>`;
   }
 
   pvStateLabel(state) {
@@ -3731,6 +3737,7 @@ class AmperePointQ22Card extends HTMLElement {
           color: var(--ap-red);
         }
         .local-data { display: grid; gap: 16px; margin-top: 20px; min-width: 0; }
+        .local-data-details .local-data { margin: 0; padding: 0 16px 16px; }
         .local-data-panel { min-width: 0; padding: 20px; }
         .local-data-panel h3 { margin: 0 0 14px; font-size: 17px; }
         .local-readings { min-width: 620px; }

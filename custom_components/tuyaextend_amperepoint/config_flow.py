@@ -360,7 +360,7 @@ class AmperePointOptionsFlowHandler(NativeLocalOptionsMixin, PrimeProfileFlowMix
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         if self._config_entry.data.get("source_integration") == LOCAL_SOURCE:
-            return await self.async_step_local_connection()
+            return await self.async_step_local_options()
         return await self.async_step_settings(user_input)
 
     async def async_step_settings(
