@@ -1,7 +1,7 @@
 """Readable PRIME measurements and a separate lossless technical table."""
 from __future__ import annotations
 import json
-from .local_source import PRIVATE_DPS
+from .local_source import PRIVATE_DPS, session_duration_divisor
 
 
 def pair(pl, en):
@@ -71,7 +71,9 @@ def leaves(value, path=""):
         yield path, value
 
 
-def readable_rows(dps):
+def readable_rows(dps, duration_divisor=None):
+    if duration_divisor is None:
+        duration_divisor = session_duration_divisor(dps.get("106"))
     rows = []
     for dp, raw in sorted(dps.items(), key=lambda x: (int(x[0]) if str(x[0]).isdigit() else 10000, str(x[0]))):
         dp = str(dp)
@@ -98,7 +100,7 @@ def readable_rows(dps):
                     "p": ("Moc całkowita", "Total power", "kW", 10),
                     "e": ("Energia sesji", "Session energy", "kWh", 10),
                     "t": ("Temperatura sterownika", "Controller temperature", "°C", 10),
-                    "d": ("Czas sesji", "Session duration", "s", 1),
+                    "d": ("Czas sesji", "Session duration", "s", duration_divisor),
                     "cp": ("Napięcie CP", "CP voltage", "V", 10),
                 }
                 if path in known and numeric:

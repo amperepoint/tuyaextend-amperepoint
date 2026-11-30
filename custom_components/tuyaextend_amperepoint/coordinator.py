@@ -97,7 +97,13 @@ from .models import (
     normalize_status,
 )
 from .source import NativeTuyaSource
-from .local_source import LOCAL_SOURCE, NativeLocalSource, LocalConnectionError
+from .local_source import (
+    LOCAL_SOURCE,
+    LocalConnectionError,
+    NativeLocalSource,
+    firmware_version,
+    session_duration_divisor,
+)
 from .prime_diagnostics import readable_rows
 from .energy import ChargingEnergy, EnergySample, PowerSample
 from .power_observer import PowerReportObserver
@@ -535,7 +541,10 @@ class AmperePointCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                            if isinstance(self.native_source, NativeLocalSource) else None),
             "read_only": (isinstance(self.native_source, NativeLocalSource)
                           and not self.native_source.controls_verified),
-            "local_diagnostics": (readable_rows(self.native_source.dps)
+            "local_diagnostics": (readable_rows(
+                                      self.native_source.dps,
+                                      duration_divisor=self._prime_duration_divisor(
+                                          self.native_source.dps.get("106")))
                                   if isinstance(self.native_source, NativeLocalSource) else []),
             "local_dp_count": (len(self.native_source.dps)
                                if isinstance(self.native_source, NativeLocalSource) else None),
@@ -799,7 +808,8 @@ class AmperePointCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if isinstance(self.native_source, NativeLocalSource):
             attrs = self.native_source.attributes()
             payload = _as_json_mapping(attrs.get('telemetry'))
-            return {**payload, '_electrical_measurements': attrs.get('electrical_measurements')}
+            return {**payload, '_electrical_measurements': attrs.get('electrical_measurements'),
+                    '_duration_divisor': self._prime_duration_divisor(attrs.get('device_information'))}
         for key in (CONF_SOURCE_RAW_DP, CONF_SOURCE_STATUS):
             entity_id = self._config(key)
             if not entity_id:
@@ -809,13 +819,30 @@ class AmperePointCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             value = state.attributes.get(PRIME_TELEMETRY_ATTRIBUTE)
             if value is not None:
+                payload = _as_json_mapping(value)
+                if not payload:
+                    return value
                 electrical = state.attributes.get("electrical_measurements")
                 if electrical is not None:
-                    payload = _as_json_mapping(value)
-                    if payload:
-                        return {**payload, "_electrical_measurements": electrical}
-                return value
+                    payload = {**payload, "_electrical_measurements": electrical}
+                return {**payload, "_duration_divisor": self._prime_duration_divisor(
+                    state.attributes.get("device_information"))}
         return None
+
+    def _prime_duration_divisor(self, device_information: Any = None) -> int:
+        """Pick the DP102 ``d`` scale from the firmware, remembering the last one seen.
+
+        A LAN read can miss DP106; the remembered version keeps the session
+        time from jumping between two scales.
+        """
+        firmware = firmware_version(device_information)
+        if firmware:
+            self._prime_firmware = firmware
+        native = self.native_source
+        product_id = native.product_id if isinstance(native, NativeLocalSource) else None
+        return session_duration_divisor(
+            firmware or getattr(self, "_prime_firmware", None), product_id
+        )
 
     def _mapped_raw_values(self) -> dict[str, Any]:
         entity_id = self._config(CONF_SOURCE_RAW_DP)
@@ -1398,7 +1425,7 @@ def _decode_prime_phase(value: Any) -> dict[str, float | None] | None:
 
 
 def _decode_prime_telemetry(
-    value: Any, electrical_measurements: Any = None
+    value: Any, electrical_measurements: Any = None, duration_divisor: int | None = None
 ) -> dict[str, Any] | None:
     """Decode known PRIME telemetry shapes without inventing missing phase data."""
     payload = value
@@ -1434,12 +1461,17 @@ def _decode_prime_telemetry(
             vehicle_connected = False
 
     duration = _as_float(payload.get("d"))
+    divisor = _duration_divisor(
+        duration_divisor if duration_divisor is not None else payload.get("_duration_divisor")
+    )
     return {
         "phases": phases,
         "power_kw": _scaled_number(payload.get("p")),
         "session_energy_kwh": _scaled_number(payload.get("e")),
         "temperature_c": _scaled_number(payload.get("t")),
-        "session_duration_s": int(duration) if duration is not None else None,
+        "session_duration_s": (
+            int(round(duration / divisor)) if duration is not None else None
+        ),
         "cp_voltage_v": cp_voltage_v,
         "vehicle_connected": vehicle_connected,
     }
@@ -1467,7 +1499,7 @@ PRIME_DP_CODES: tuple[tuple[str, str, int], ...] = (
 
 # DP102 fields, unpacked into one raw row each: (payload key, code, unit,
 # scale, index inside a phase array).
-PRIME_TELEMETRY_FIELDS: tuple[tuple[str, str, str, float, int | None], ...] = (
+PRIME_TELEMETRY_FIELDS: tuple[tuple[str, str, str, float | None, int | None], ...] = (
     ("L1", "l1_voltage_v", "V", 10, 0),
     ("L1", "l1_current_a", "A", 10, 1),
     ("L1", "l1_power_kw", "kW", 10, 2),
@@ -1481,11 +1513,18 @@ PRIME_TELEMETRY_FIELDS: tuple[tuple[str, str, str, float, int | None], ...] = (
     ("e", "session_energy_kwh", "kWh", 10, None),
     ("t", "temp_current_c", "C", 10, None),
     ("cp", "cp_voltage_v", "V", 10, None),
-    ("d", "session_duration_s", "s", 1, None),
+    # Scale None: tenths of a second from firmware V9, see session_duration_divisor.
+    ("d", "session_duration_s", "s", None, None),
 )
 
 
-def _prime_telemetry_fields(payload: Any) -> dict[str, dict[str, Any]]:
+def _duration_divisor(value: Any) -> int:
+    return value if type(value) is int and value > 0 else 1
+
+
+def _prime_telemetry_fields(
+    payload: Any, duration_divisor: int = 1
+) -> dict[str, dict[str, Any]]:
     """Unpack DP102 into one entry per reading.
 
     The charger delivers all of its live measurements inside a single JSON
@@ -1499,6 +1538,8 @@ def _prime_telemetry_fields(payload: Any) -> dict[str, dict[str, Any]]:
 
     fields: dict[str, dict[str, Any]] = {}
     for key, code, unit, scale, index in PRIME_TELEMETRY_FIELDS:
+        if scale is None:
+            scale = _duration_divisor(duration_divisor)
         value = payload.get(key)
         if index is not None:
             if not isinstance(value, list | tuple) or len(value) <= index:
@@ -1538,8 +1579,10 @@ def _prime_raw_metadata(state: Any, attributes: dict[str, Any]) -> dict[str, Any
     Without this the dashboard shows the JSON payloads verbatim in both the
     raw and the decoded column, with no DP number.
     """
+    divisor = session_duration_divisor(attributes.get("device_information"))
     telemetry = _decode_prime_telemetry(
-        attributes.get(PRIME_TELEMETRY_ATTRIBUTE), attributes.get("electrical_measurements")
+        attributes.get(PRIME_TELEMETRY_ATTRIBUTE), attributes.get("electrical_measurements"),
+        duration_divisor=divisor,
     )
     if telemetry is None:
         return {}
@@ -1554,7 +1597,7 @@ def _prime_raw_metadata(state: Any, attributes: dict[str, Any]) -> dict[str, Any
     if "telemetry" in metadata:
         metadata["telemetry"]["meaning"] = _prime_telemetry_summary(telemetry)
     for code, field in _prime_telemetry_fields(
-        attributes.get(PRIME_TELEMETRY_ATTRIBUTE)
+        attributes.get(PRIME_TELEMETRY_ATTRIBUTE), divisor
     ).items():
         metadata[code] = {
             "dp_id": 102,

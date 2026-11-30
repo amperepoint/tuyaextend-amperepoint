@@ -33,7 +33,7 @@ again and its purpose is known.
 | DP | Observed value / payload | Interpretation | Confidence |
 | --- | --- | --- | --- |
 | `101` | `101` while idle; `300` after a vehicle was connected | State-related numeric field; exact meaning not yet decoded. | Observed, undecoded |
-| `102` | `{"L1":[2180,66,14],"L2":[0,0,0],"L3":[0,0,0],"t":360,"p":14,"d":1340,"e":1,"cp":60}` | Packed live telemetry. `L1` is voltage, current and power scaled by 10 (`218.0 V`, `6.6 A`, `1.4 kW`). `t` is temperature scaled by 10 (`36.0 C`); `p` is total power in tenths of kW; `d` is session duration in seconds; `e` is session energy in tenths of kWh (`0.1 kWh`); `cp` is control-pilot voltage scaled by 10 (`6.0 V`). | Confirmed during charging |
+| `102` | `{"L1":[2180,66,14],"L2":[0,0,0],"L3":[0,0,0],"t":360,"p":14,"d":1340,"e":1,"cp":60}` | Packed live telemetry. `L1` is voltage, current and power scaled by 10 (`218.0 V`, `6.6 A`, `1.4 kW`). `t` is temperature scaled by 10 (`36.0 C`); `p` is total power in tenths of kW; `d` is session duration in tenths of a second (firmware V9 and later; see below); `e` is session energy in tenths of kWh (`0.1 kWh`); `cp` is control-pilot voltage scaled by 10 (`6.0 V`). | Confirmed during charging |
 | `103` | `{"t":"2026-07-16 17:46:39", "r":[1,1]}` | Event/session-related structured value; exact meaning unknown. | Observed, undecoded |
 | `106` | `{"r":"Type B, AC 30mA + DC 6mA","fv":"(V9.1.0)F1.4.1"}` | RCD specification and firmware version. | Confirmed |
 | `107` | `[6,8,10,13,16,20,25,32]` | Permitted current-limit settings, in amperes. | Confirmed |
@@ -61,6 +61,18 @@ The direct LAN status changed after plugging in a vehicle:
 This confirms that the charger entered its working state and delivered energy
 on L1. The charging sample confirmed `1.4 kW` power and `0.1 kWh` session
 energy.
+
+### Session duration scale (2026-11-30)
+
+Tuya device logs show DP102 `d` rising by about 600 per minute while charging
+on `(V9.1.1)F1.4.2` (packed layout) and `(V11.22.0)F2.0.3` (split layout,
+product `skkg3zksmiibll2r`): it counts tenths of a second. The session record
+(`充电记录`) of the same chargers keeps whole seconds, for example 5035 s for
+a session whose last DP102 `d` was 50220. Earlier releases read `d` as seconds,
+so the session time was ten times too long. From 0.6.4 the integration divides
+by 10 when DP106 reports V9 or later, or when the product is
+`skkg3zksmiibll2r`; `(V8.0.7)F1.3.6` and `(V7.0.0)F2.0.0` are not confirmed
+and keep the previous reading.
 
 ## tuya-local profile status
 
@@ -96,7 +108,7 @@ dashboard entities:
 | `L2[0..2]` | `/ 10` | Voltage, current and power L2 |
 | `L3[0..2]` | `/ 10` | Voltage, current and power L3 |
 | `cp` | `/ 10` | Control-pilot voltage and Vehicle connected |
-| `d` | seconds | Session duration, displayed in minutes |
+| `d` | `/ 10` from firmware V9 | Session duration, displayed in minutes |
 
 The DP102 session counter is used directly when no cumulative total-energy
 source is configured. These mappings depend on the local `tuya-local` entity;
