@@ -19,3 +19,5 @@ Update to **v0.6.4** through HACS and restart Home Assistant. Set the tariff in 
 ## Validation
 
 400 Python and 26 frontend tests pass. The unit comes from Tuya device logs of November 2026: on `(V11.22.0)F2.0.3` DP102 `d` read 18000 after 30 minutes of charging, 36000 after 60 minutes and 50220 at the end of a session the charger recorded as 5035 s; on `(V9.1.1)F1.4.2` it rose by about 600 per minute. A test replays a customer value: `d` 192768 is now 321.3 min, not 3212.8 min. Setup checks passed on HA **2025.2.0 and 2026.9.4**, and both releases serialize the new tariff form.
+
+Changes in [PR #52](https://github.com/amperepoint/tuyaextend-amperepoint/pull/52).
