@@ -371,6 +371,7 @@ class AmperePointSensor(AmperePointEntity, SensorEntity):
             "product_id": self.coordinator.data.get("product_id"),
             "local_host": self.coordinator.data.get("local_host"),
             "read_only": self.coordinator.data.get("read_only", False),
+            "local_switch_observed": self.coordinator.data.get("local_switch_observed"),
             "local_diagnostics": self.coordinator.data.get("local_diagnostics", []),
             "local_dp_count": self.coordinator.data.get("local_dp_count"),
             "local_command_status": self.coordinator.data.get("local_command_status"),

@@ -541,6 +541,11 @@ class AmperePointCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                            if isinstance(self.native_source, NativeLocalSource) else None),
             "read_only": (isinstance(self.native_source, NativeLocalSource)
                           and not self.native_source.controls_verified),
+            # False while a controllable charger has not reported DP140: the
+            # current limit works, start/pause waits for the first report.
+            "local_switch_observed": (self.native_source.switch_observed
+                                      if isinstance(self.native_source, NativeLocalSource)
+                                      and self.native_source.controls_verified else None),
             "local_diagnostics": (readable_rows(
                                       self.native_source.dps,
                                       duration_divisor=self._prime_duration_divisor(

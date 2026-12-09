@@ -1295,6 +1295,51 @@ class AmperePointQ22Card extends HTMLElement {
     this._pendingChargingTimer = null;
   }
 
+  // A controllable LAN charger may not have reported its start/pause state
+  // (DP140) yet: after power-up some firmware reports it only once charging
+  // starts. The current limit works; start/pause cannot be confirmed. The
+  // switch is then unknown, so the card shows no Start button.
+  localSwitchPending(attrs = {}) {
+    return attrs.source_type === "amperepoint_local" && !attrs.read_only
+      && attrs.local_switch_observed === false;
+  }
+
+  localSwitchPendingHint() {
+    return this.lang() === "pl"
+      ? "Start i pauza z Home Assistant zadziałają, gdy ładowarka zgłosi stan ładowania. Po włączeniu zasilania zgłasza go dopiero po rozpoczęciu ładowania."
+      : "Start and pause from Home Assistant work once the charger reports its charging state. After power-up it reports it only once charging starts.";
+  }
+
+  localControlTitle(running, pending) {
+    const pl = this.lang() === "pl";
+    if (pending) return pl ? "Stan ładowania nieznany" : "Charging state unknown";
+    return pl ? (running ? "Ładowanie włączone" : "Ładowanie wyłączone")
+      : (running ? "Charging enabled" : "Charging disabled");
+  }
+
+  localSourceLabel(attrs = {}) {
+    const pl = this.lang() === "pl";
+    if (attrs.read_only) {
+      return pl ? "Odczyt bez Tuya Local i bez chmury. Sterowanie niezweryfikowane."
+        : "Readings without Tuya Local or cloud. Controls not verified.";
+    }
+    if (this.localSwitchPending(attrs)) {
+      return pl ? "Bez Tuya Local i bez chmury. Prąd przez LAN · start/stop, gdy ładowarka zgłosi stan ładowania · tryby i planer w Home Assistant."
+        : "No Tuya Local or cloud. Current over LAN · start/stop once the charger reports its charging state · modes and planner in Home Assistant.";
+    }
+    return pl ? "Bez Tuya Local i bez chmury. Start/stop i prąd przez LAN · tryby i planer w Home Assistant."
+      : "No Tuya Local or cloud. Start/stop and current over LAN · modes and planner in Home Assistant.";
+  }
+
+  localCommandErrorText(code) {
+    if (code === "local_switch_not_observed") {
+      return this.lang() === "pl"
+        ? "ładowarka nie zgłosiła stanu ładowania, nic nie wysłano"
+        : "the charger has not reported its charging state, nothing was sent";
+    }
+    return code;
+  }
+
   async setCurrentLimit(value) {
     const entityId = this.config.entities.currentLimit;
     if (!this.hasEntity(entityId)) return;
@@ -2382,6 +2427,7 @@ class AmperePointQ22Card extends HTMLElement {
     const e = this.config.entities;
     const localAttrs = this._hass?.states?.[e.rawDp]?.attributes || {};
     const nativeLocal = localAttrs.source_type === "amperepoint_local";
+    const switchPending = this.localSwitchPending(localAttrs);
     const nativeStatus = localAttrs.local_diagnostics?.find((row) => row.dp === "101")?.display;
     const statusText = nativeLocal && nativeStatus ? this.escape(nativeStatus[this.lang()] || nativeStatus.en) : this.human(this.state(e.status));
     const cpState = this.state(e.cp);
@@ -2466,7 +2512,7 @@ class AmperePointQ22Card extends HTMLElement {
           <div class="card-title">
             <div>
               <span>${this.t("control")}</span>
-              <strong>${nativeLocal ? (this.lang() === "pl" ? (sessionRunning ? "Ładowanie włączone" : "Ładowanie wyłączone") : (sessionRunning ? "Charging enabled" : "Charging disabled")) : (charging ? this.t("activeSession") : this.t("ready"))}</strong>
+              <strong${switchPending ? ` title="${this.escape(this.localSwitchPendingHint())}"` : ""}>${nativeLocal ? this.localControlTitle(sessionRunning, switchPending) : (charging ? this.t("activeSession") : this.t("ready"))}</strong>
             </div>
             ${
               hasSwitch
@@ -2589,17 +2635,13 @@ class AmperePointQ22Card extends HTMLElement {
     const versionInfo = this.dashboardVersionInfo();
     const settingsPath = this.integrationSettingsPath();
     const localOnline = nativeLocal && localAttrs.source_online && !["unavailable", "unknown"].includes(this.state(e.rawDp));
-    const localLabel = this.lang() === "pl"
-      ? (localAttrs.read_only ? "Odczyt bez Tuya Local i bez chmury. Sterowanie niezweryfikowane."
-         : "Bez Tuya Local i bez chmury. Start/stop i prąd przez LAN · tryby i planer w Home Assistant.")
-      : (localAttrs.read_only ? "Readings without Tuya Local or cloud. Controls not verified."
-         : "No Tuya Local or cloud. Start/stop and current over LAN · modes and planner in Home Assistant.");
+    const localLabel = this.localSourceLabel(localAttrs);
     const localNotice = nativeLocal ? '<div class="empty-state" role="status">' + this.escape(
       'AmperePoint Local · ' + (localOnline ? 'LAN OK' : 'OFFLINE') + ' · ' +
       (localAttrs.local_host || 'LAN') + '. ' + localLabel) + '<br>' +
       this.escape((this.lang() === 'pl' ? 'Komenda LAN: ' : 'LAN command: ') +
         this.plannerCommandLabel(localAttrs.local_command_status) +
-        (localAttrs.local_command_error ? ' · ' + localAttrs.local_command_error : '')) + '</div>' : '';
+        (localAttrs.local_command_error ? ' · ' + this.localCommandErrorText(localAttrs.local_command_error) : '')) + '</div>' : '';
     const renderState = this.beginDomReplacement();
 
     this.innerHTML = `

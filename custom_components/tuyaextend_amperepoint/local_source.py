@@ -30,6 +30,13 @@ V11_FIRMWARE = re.compile(r"\(V11\.22\.\d+\)F2\.0\.\d+")
 FIRMWARE_MAJOR = re.compile(r"\(V(\d+)\.")
 SNAPSHOT_DPS = ("102", "106", "109")
 SNAPSHOT_ATTEMPTS = 3
+# Readable context for errors shown in Home Assistant; the code stays first.
+ERROR_HINTS = {
+    "local_switch_not_observed": (
+        "the charger has not reported its start/pause state (DP140) yet, so start "
+        "or pause cannot be confirmed. After power-up it reports it once charging "
+        "starts. Nothing was sent."),
+}
 
 
 def public_dps(dps: dict) -> dict:
@@ -107,9 +114,16 @@ def detected_control_profile(dps: dict, family: str) -> str | None:
             or not 6 <= dps["152"] <= 80):
         return None
     telemetry = as_mapping(dps.get("102"))
-    if (family == "prime_split"
-            and type(dps.get("140")) is bool):
-        return CONTROL_PROFILE
+    if family == "prime_split":
+        # DP140 may be missing, but never of another type. After power-up,
+        # (V11.22.20)F2.0.6 reported no DP140 and left a DP140 command
+        # unanswered, while it confirmed DP150; it reported DP140 once charging
+        # started (Tuya MCU frames read over SWD, 2026-12-09). Start/pause
+        # still needs DP140, see switch_observed(). Without DP140, packed
+        # telemetry (L1) is no split.
+        if "140" in dps:
+            return CONTROL_PROFILE if type(dps["140"]) is bool else None
+        return None if isinstance(telemetry.get("L1"), list) else CONTROL_PROFILE
     if (family == "prime_packed"
             and isinstance(telemetry.get("L1"), list)
             and type(dps.get("101")) is int
@@ -127,6 +141,17 @@ def control_supported(config: dict, dps: dict, family: str) -> bool:
         profile = CONTROL_PROFILE
     return (profile in CONTROL_PROFILES
             and detected_control_profile(dps, family) == profile)
+
+
+def switch_observed(dps: dict, family: str) -> bool:
+    """Whether fresh state can confirm a start/pause command.
+
+    Split firmware confirms it by a reported DP140; packed firmware keeps DP140
+    write-only and confirms it by DP101/109 instead.
+    """
+    profile = detected_control_profile(dps, family)
+    return (profile == PACKED_CONTROL_PROFILE
+            or (profile == CONTROL_PROFILE and type(dps.get("140")) is bool))
 
 
 def charging_enabled(dps: dict, family: str) -> bool | None:
@@ -154,6 +179,9 @@ def write_local(config: dict, code: str, value: Any) -> dict:
     if not control_supported(config, before["dps"], before["family"]):
         raise LocalConnectionError("local_control_not_verified")
     if code == "switch" and type(value) is bool:
+        if not switch_observed(before["dps"], before["family"]):
+            # Nothing is sent: the result could not be confirmed.
+            raise LocalConnectionError("local_switch_not_observed")
         mode = as_mapping(before["dps"].get("151")).get("m")
         if value and not (type(mode) is int and mode == 0):
             raise LocalConnectionError("local_immediate_mode_required")
@@ -353,6 +381,11 @@ class NativeLocalSource:
     def controls_verified(self):
         return control_supported(self.config, self.dps, self.family)
 
+    @property
+    def switch_observed(self):
+        """Start/pause is confirmable; the current limit does not need it."""
+        return switch_observed(self.dps, self.family)
+
     def definition(self, code):
         if code == "charge_cur_set":
             return {"dp_id": 150, "min": 6, "max": current_max(self.dps),
@@ -377,7 +410,9 @@ class NativeLocalSource:
                 result = await self.hass.async_add_executor_job(write_local, self.config, code, value)
             except LocalConnectionError as err:
                 self.command_status, self.command_error = "failed", str(err)
-                raise HomeAssistantError(f"AmperePoint Local: {err}") from None
+                hint = ERROR_HINTS.get(str(err))
+                message = f"AmperePoint Local: {err}" + (f" - {hint}" if hint else "")
+                raise HomeAssistantError(message) from None
             self.dps, self.family = result["dps"], result["family"]
             self.available = True
             self.command_status = "confirmed"
