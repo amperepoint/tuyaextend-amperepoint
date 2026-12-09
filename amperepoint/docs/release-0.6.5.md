@@ -17,3 +17,5 @@ Update to **v0.6.5** through HACS and restart Home Assistant. If LAN controls co
 ## Validation
 
 418 Python and 29 frontend tests pass. A new fixture holds the LAN read of the office charger `(V11.22.20)F2.0.6` after power-up on 2026-12-09, with neither DP140 nor DP102. Tuya MCU frames read over SWD that day show that the MCU did not report DP140 after power-up (checked to 10:43) and did not answer a DP140 command sent then, while it confirmed DP150 at once; once charging started, it reported DP140. The same logic ran on that charger as a local patch of 0.6.4: current limit 16, 15, 16 A confirmed, start refused without a command, pause and resume during charging confirmed. Details: `amperepoint/docs/prime-v11-local-controls-20261103.md`.
+
+Changes in [PR #53](https://github.com/amperepoint/tuyaextend-amperepoint/pull/53).
