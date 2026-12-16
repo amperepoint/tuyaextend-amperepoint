@@ -21,3 +21,5 @@ Update to **v0.6.6** through HACS and restart Home Assistant. Set the limit in t
 ## Validation
 
 438 Python and 32 frontend tests pass. New tests replay a 22:05–05:55 interval with 20 kWh on synthetic meter readings: the stop after 20 kWh, the next night starting from zero, a Home Assistant restart in the middle, a missing meter (charging to the end), a raised limit, a manual override inside the interval, PV surplus, and the LAN session counter restarting with a new session. The real Home Assistant setup check (2025.2.0 and 2026.7.2) now also saves such an interval through the service, reads the count from the planner sensor, refuses a 0 kWh limit and keeps the count over a reload. The dashboard field, its validation and the summary were checked in a browser with stub data at desktop, tablet and phone widths. Not yet tried with a charging car.
+
+Changes in [PR #54](https://github.com/amperepoint/tuyaextend-amperepoint/pull/54).
