@@ -1,6 +1,9 @@
 set_planner:
   name: Set charging planner
-  description: Save and enable or disable the minute-accurate weekly charging plan.
+  description: >-
+    Save and enable or disable the minute-accurate weekly charging plan. A
+    window may set energy_kwh (0.1-200 kWh): it then stops once that much energy
+    has been delivered since the window started, or at its end.
   fields:
     config_entry_id:
       required: true
@@ -19,6 +22,7 @@ set_planner:
           start: "22:15"
           end: "06:45"
           current_a: 16
+          energy_kwh: 20
       selector:
         object:
 

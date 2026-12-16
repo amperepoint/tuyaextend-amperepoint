@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from support import load_integration_module
@@ -169,6 +170,28 @@ class LocalPlannerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(module.PlannerConfigError):
             await planner.async_set_override("charge", current_a=6.5)
         self.assertEqual(planner.coordinator.commands, [])
+
+    async def test_window_energy_limit_uses_the_device_session_counter(self):
+        planner = make()
+        now = [datetime(2026, 12, 14, 22, 5, tzinfo=timezone.utc)]
+        planner_dt = sys.modules[module.AmperePointPlanner.__module__].dt_util
+        with patch.object(planner_dt, "now", lambda: now[0]):
+            window = dict(id="night", days=list(range(7)), start="22:05", end="05:55",
+                          current_a=16, energy_kwh=5)
+            await planner.async_set_config(True, [window])
+            self.assertEqual(planner.state, "scheduled_charging")
+            for minutes, reading in ((30, 3.0), (10, 0.0), (30, 2.5)):
+                now[0] += timedelta(minutes=minutes)
+                planner.coordinator.data["local_session_energy_kwh"] = reading
+                await planner.async_evaluate("coordinator")
+            # 3 kWh, a new session from zero, then 2.5 kWh: 5.5 kWh in total.
+            self.assertEqual(planner.coordinator.commands, [("switch", False)])
+            await planner.async_evaluate("coordinator")
+            snapshot = planner.snapshot()
+        self.assertEqual(planner.state, "window_energy_reached")
+        self.assertEqual(snapshot["window_energy"]["delivered_kwh"], 5.5)
+        self.assertEqual(snapshot["charging_mode"], "charge_schedule")
+        self.assertEqual(snapshot["window_energy"]["resume_at"], "2026-12-15T22:05:00+00:00")
 
     async def test_ha_mode_and_target_entities_use_planner_not_device_dp(self):
         select = load_integration_module("select")

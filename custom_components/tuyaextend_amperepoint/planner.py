@@ -17,11 +17,15 @@ from .coordinator import AmperePointCoordinator
 from .surplus import STATE_DISABLED as SURPLUS_DISABLED, STATE_NO_DATA as SURPLUS_NO_DATA
 from .planner_model import (
     PlannerConfigError,
+    accumulate_energy,
     active_window,
+    active_windows,
     matches_expected,
     next_transition,
     next_window_start,
     normalize_windows,
+    occurrence_key,
+    upcoming_boundaries,
 )
 
 
@@ -35,6 +39,11 @@ COMMAND_SETTLE = timedelta(seconds=6)
 # Sends of one command against fresh data that still contradicts it, before
 # the planner falls back to the timeout and retry delay.
 MAX_COMMAND_RESENDS = 3
+# Lifetime counters only grow; every other meter is a session counter that
+# starts again from zero with a new charging session.
+LIFETIME_ENERGY_METERS = frozenset({"total_energy_kwh"})
+# Three phases at 230 V: the most energy per hour a current limit allows.
+KW_PER_AMPERE_THREE_PHASE = 3 * 230 / 1000
 
 
 class AmperePointPlanner:
@@ -46,6 +55,9 @@ class AmperePointPlanner:
     current_episode: str | None = None
     _data_updated_at: datetime | None = None
     _command_resends = 0
+    # Energy counted for each active window occurrence that has an energy
+    # limit, keyed by occurrence. None until the first one is tracked.
+    window_energy: dict[str, dict[str, Any]] | None = None
 
     def __init__(
         self,
@@ -58,6 +70,7 @@ class AmperePointPlanner:
         self.coordinator = coordinator
         self.config: dict[str, Any] = {"enabled": False, "windows": []}
         self.override: dict[str, Any] | None = None
+        self.window_energy = {}
         self.pending: dict[str, Any] | None = None
         self.command_status = "idle"
         self.last_confirmation: dict[str, Any] | None = None
@@ -94,6 +107,16 @@ class AmperePointPlanner:
         self.managed_charging = bool(stored.get("managed_charging", False))
         episode = stored.get("current_episode")
         self.current_episode = episode if isinstance(episode, str) else None
+        stored_energy = stored.get("window_energy")
+        self.window_energy = (
+            {
+                str(key): dict(budget)
+                for key, budget in stored_energy.items()
+                if isinstance(budget, dict)
+            }
+            if isinstance(stored_energy, dict)
+            else {}
+        )
         stored_pending = stored.get("pending")
         self.last_confirmation = stored.get("last_confirmation")
         if isinstance(stored_pending, dict) and matches_expected(
@@ -242,6 +265,10 @@ class AmperePointPlanner:
     async def async_evaluate(self, reason: str) -> None:
         async with self._lock:
             now = dt_util.now()
+            # Energy is counted on every evaluation, also while a command is
+            # in flight or an override owns charging, so that a window's
+            # limit covers everything delivered since the window started.
+            await self._async_track_window_energy(now)
             if await self._async_confirm_pending(now):
                 return
 
@@ -475,8 +502,115 @@ class AmperePointPlanner:
         if desired.get("state") == "scheduled_charging":
             active = active_window(self.config["windows"], now)
             if active:
-                return f"window:{active.get('id', '')}:{active['active_start'].isoformat()}"
+                return occurrence_key(active)
         return None
+
+    async def _async_track_window_energy(self, now: datetime) -> None:
+        """Count the energy of every active window occurrence with a limit.
+
+        Each occurrence keeps its own count from the moment it starts, so the
+        next day's window starts again from zero. Counts of occurrences that
+        ended, lost their limit or belong to a disabled plan are dropped.
+        """
+        budgets = self.window_energy if self.window_energy is not None else {}
+        self.window_energy = budgets
+        limited: dict[str, dict[str, Any]] = {}
+        if self.config.get("enabled"):
+            limited = {
+                occurrence_key(window): window
+                for window in active_windows(self.config.get("windows", []), now)
+                if window.get("energy_kwh")
+            }
+        changed = False
+        for key in [key for key in budgets if key not in limited]:
+            del budgets[key]
+            changed = True
+        if limited:
+            meter_key, reading = self._energy_meter()
+            resets = meter_key not in LIFETIME_ENERGY_METERS
+            for key, window in limited.items():
+                budget = budgets.get(key)
+                if budget is None:
+                    budget = budgets[key] = {
+                        "window_id": window["id"],
+                        "started_at": window["active_start"].isoformat(),
+                        "ends_at": window["active_end"].isoformat(),
+                        "delivered_kwh": 0.0,
+                    }
+                    changed = True
+                target = float(window["energy_kwh"])
+                if budget.get("target_kwh") != target:
+                    budget["target_kwh"] = target
+                    changed = True
+                if accumulate_energy(
+                    budget,
+                    meter_key,
+                    reading,
+                    now,
+                    resets=resets,
+                    max_power_kw=self._max_power_kw(),
+                ):
+                    changed = True
+        if changed:
+            await self._async_save()
+
+    def _max_power_kw(self) -> float:
+        try:
+            current = float(self.coordinator.model_limits.max_current_a)
+        except (AttributeError, TypeError, ValueError):
+            current = 32.0
+        return max(1.0, current) * KW_PER_AMPERE_THREE_PHASE
+
+    def _window_energy_budget(
+        self, window: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if not window or not window.get("energy_kwh") or not self.window_energy:
+            return None
+        return self.window_energy.get(occurrence_key(window))
+
+    def _window_energy_reached(self, window: dict[str, Any] | None) -> bool:
+        budget = self._window_energy_budget(window)
+        if budget is None:
+            return False
+        delivered = float(budget.get("delivered_kwh", 0))
+        return delivered >= float(window["energy_kwh"]) - 1e-9
+
+    def _resume_after_window_energy(
+        self, now: datetime, reached_key: str
+    ) -> datetime | None:
+        """Return when charging can start again after a reached limit."""
+        windows = self.config.get("windows", [])
+        for boundary in upcoming_boundaries(windows, now):
+            winner = active_window(windows, boundary)
+            if winner is None or occurrence_key(winner) == reached_key:
+                continue
+            if self._window_energy_reached(winner):
+                continue
+            return boundary
+        return None
+
+    def _window_energy_snapshot(
+        self, now: datetime, active: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        budget = self._window_energy_budget(active)
+        if budget is None:
+            return None
+        target = float(active["energy_kwh"])
+        delivered = float(budget.get("delivered_kwh", 0))
+        reached = delivered >= target - 1e-9
+        snapshot = {
+            "window_id": active["id"],
+            "target_kwh": target,
+            "delivered_kwh": round(delivered, 3),
+            "reached": reached,
+            "meter_available": budget.get("meter_available") is True,
+            "started_at": budget.get("started_at"),
+            "ends_at": budget.get("ends_at"),
+        }
+        if reached:
+            resume = self._resume_after_window_energy(now, occurrence_key(active))
+            snapshot["resume_at"] = resume.isoformat() if resume else None
+        return snapshot
 
     async def _async_follow_current(self, current: float) -> None:
         """Keep a running override in line with a current set from outside."""
@@ -523,6 +657,10 @@ class AmperePointPlanner:
 
         plan_enabled = bool(self.config.get("enabled"))
         active = active_window(self.config["windows"], now) if plan_enabled else None
+        if self._window_energy_reached(active):
+            # The occurrence delivered its energy limit: it no longer permits
+            # charging, PV surplus included, until it ends.
+            return {"charging": False, "state": "window_energy_reached"}
         surplus = self._surplus_desired(now, plan_enabled, active)
         if surplus is not None:
             return surplus
@@ -628,13 +766,17 @@ class AmperePointPlanner:
         now = dt_util.now()
         active = active_window(self.config["windows"], now)
         upcoming = next_transition(self.config["windows"], now)
+        window_energy = self._window_energy_snapshot(now, active)
         return {
             "config_entry_id": self.entry.entry_id,
             "enabled": self.config.get("enabled", False),
             "windows": self.config.get("windows", []),
             "active_window": _serialize_window(active),
+            "window_energy": window_energy,
             "next_action": _serialize_event(upcoming),
-            "effective_next_action": self._effective_next_action(upcoming),
+            "effective_next_action": self._effective_next_action(
+                upcoming, window_energy
+            ),
             "override": self.override,
             "command_status": self.command_status,
             "pending": self.pending,
@@ -644,7 +786,9 @@ class AmperePointPlanner:
         }
 
     def _effective_next_action(
-        self, upcoming: dict[str, Any] | None
+        self,
+        upcoming: dict[str, Any] | None,
+        window_energy: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if self.override:
             mode = self.override.get("mode")
@@ -667,12 +811,26 @@ class AmperePointPlanner:
                     "action": "resume_plan",
                     "at": self.override.get("until"),
                 }
+        if window_energy and window_energy.get("reached"):
+            resume_at = window_energy.get("resume_at")
+            if not resume_at:
+                return None
+            return {
+                "source": "weekly_plan",
+                "action": "start",
+                "at": resume_at,
+                "after": "window_energy_reached",
+            }
         if not upcoming:
             return None
-        return {
+        effective = {
             **_serialize_event(upcoming),
             "source": "weekly_plan",
         }
+        if window_energy:
+            effective["energy_target_kwh"] = window_energy.get("target_kwh")
+            effective["energy_delivered_kwh"] = window_energy.get("delivered_kwh")
+        return effective
 
     async def _async_save(self) -> None:
         await self._store.async_save(
@@ -687,6 +845,7 @@ class AmperePointPlanner:
                 else None,
                 "managed_charging": self.managed_charging,
                 "current_episode": self.current_episode,
+                "window_energy": self.window_energy or {},
                 **self._storage_extra(),
             }
         )

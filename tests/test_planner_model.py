@@ -267,5 +267,122 @@ class PlannerTransitionTests(unittest.TestCase):
         self.assertEqual(actions, ["start", "stop"])
 
 
+class WindowEnergyLimitTests(unittest.TestCase):
+    BASE = _window("night", EVERY_DAY, "22:05", "05:55")
+
+    def test_energy_limit_is_optional(self) -> None:
+        for empty in ({}, {"energy_kwh": None}, {"energy_kwh": ""}, {"energy_kwh": "  "}):
+            with self.subTest(empty=empty):
+                window = normalize_windows([{**self.BASE, **empty}])[0]
+                self.assertNotIn("energy_kwh", window)
+
+    def test_energy_limit_is_normalized_and_survives_a_second_pass(self) -> None:
+        windows = normalize_windows([{**self.BASE, "energy_kwh": "20"}])
+        self.assertEqual(windows[0]["energy_kwh"], 20.0)
+        self.assertEqual(normalize_windows(windows)[0]["energy_kwh"], 20.0)
+
+    def test_invalid_energy_limits_are_rejected(self) -> None:
+        for invalid in (0, 0.05, 200.5, -1, "abc", True, float("nan"), float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(PlannerConfigError):
+                normalize_windows([{**self.BASE, "energy_kwh": invalid}])
+
+    def test_active_windows_lists_every_covering_occurrence(self) -> None:
+        windows = normalize_windows(
+            [
+                _window("outer", THURSDAY, "22:00", "06:00"),
+                _window("inner", THURSDAY, "23:00", "01:00", priority=1),
+            ]
+        )
+        now = _at(0, "23:30")
+        keys = {
+            planner_model.occurrence_key(window)
+            for window in planner_model.active_windows(windows, now)
+        }
+        self.assertEqual(
+            keys,
+            {
+                "window:outer:2026-07-16T22:00:00+02:00",
+                "window:inner:2026-07-16T23:00:00+02:00",
+            },
+        )
+        self.assertEqual(active_window(windows, now)["id"], "inner")
+
+    def test_upcoming_boundaries_lie_after_now_in_order(self) -> None:
+        windows = normalize_windows([_window("night", THURSDAY, "22:05", "05:55")])
+        boundaries = planner_model.upcoming_boundaries(windows, _at(0, "23:00"))
+        self.assertEqual(boundaries[:2], [_at(1, "05:55"), _at(7, "22:05")])
+        self.assertEqual(boundaries, sorted(boundaries))
+
+
+class EnergyAccumulationTests(unittest.TestCase):
+    STEP = timedelta(minutes=10)
+    MAX_POWER_KW = 22.08
+
+    def _feed(self, readings, *, resets, meter="meter"):
+        budget = {"delivered_kwh": 0.0}
+        now = _at(0, "22:05")
+        for reading in readings:
+            planner_model.accumulate_energy(
+                budget,
+                meter,
+                reading,
+                now,
+                resets=resets,
+                max_power_kw=self.MAX_POWER_KW,
+            )
+            now += self.STEP
+        return budget
+
+    def test_first_reading_only_sets_the_reference(self) -> None:
+        budget = self._feed([1200.0], resets=False)
+        self.assertEqual(budget["delivered_kwh"], 0.0)
+        self.assertEqual(budget["last_meter_kwh"], 1200.0)
+        self.assertTrue(budget["meter_available"])
+
+    def test_lifetime_counter_ignores_zero_after_power_on_and_drops(self) -> None:
+        # +1.5, a zero after a power cut is skipped, +1.5, a drop only moves
+        # the reference, +1.0.
+        budget = self._feed(
+            [1200.0, 1201.5, 0.0, 1201.5, 1203.0, 1190.0, 1191.0], resets=False
+        )
+        self.assertAlmostEqual(budget["delivered_kwh"], 4.0)
+
+    def test_session_counter_restart_counts_the_new_session(self) -> None:
+        self.assertAlmostEqual(
+            self._feed([5.0, 6.0, 0.0, 2.0], resets=True)["delivered_kwh"], 3.0
+        )
+        # The restart was missed and the new session already metered 1.2 kWh.
+        self.assertAlmostEqual(
+            self._feed([5.0, 6.0, 1.2], resets=True)["delivered_kwh"], 2.2
+        )
+
+    def test_implausible_jump_is_not_counted(self) -> None:
+        # 5399.5 kWh in ten minutes cannot come from one charger.
+        budget = self._feed([0.5, 5400.0, 5401.0], resets=False)
+        self.assertAlmostEqual(budget["delivered_kwh"], 1.0)
+
+    def test_missing_reading_keeps_the_count_and_flags_the_meter(self) -> None:
+        budget = self._feed([10.0, 11.0, None], resets=True)
+        self.assertAlmostEqual(budget["delivered_kwh"], 1.0)
+        self.assertFalse(budget["meter_available"])
+        self.assertEqual(budget["last_meter_kwh"], 11.0)
+
+    def test_another_meter_only_sets_a_new_reference(self) -> None:
+        budget = {"delivered_kwh": 0.0}
+        now = _at(0, "22:05")
+        readings = [
+            ("session_energy_kwh", 3.0, True),
+            ("session_energy_kwh", 4.0, True),
+            ("total_energy_kwh", 1500.0, False),
+            ("total_energy_kwh", 1502.0, False),
+        ]
+        for meter, reading, resets in readings:
+            planner_model.accumulate_energy(
+                budget, meter, reading, now, resets=resets, max_power_kw=22.08
+            )
+            now += self.STEP
+        self.assertAlmostEqual(budget["delivered_kwh"], 3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

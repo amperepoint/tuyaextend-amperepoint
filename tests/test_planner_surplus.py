@@ -107,6 +107,24 @@ class SurplusOwnershipTests(unittest.TestCase):
         self.assertTrue(desired["charging"])
         self.assertEqual(desired["current_a"], 10.0)
 
+    def test_window_energy_limit_also_ends_surplus_charging(self) -> None:
+        window = {**_window("10:00", "14:00", 16.0), "energy_kwh": 5.0}
+        planner = _planner(
+            _decision(surplus.STATE_CHARGING_PV, charging=True, current_a=10.0),
+            enabled=True,
+            windows=[window],
+        )
+        active = planner_model.active_window(planner.config["windows"], NOW)
+        planner.window_energy = {
+            planner_model.occurrence_key(active): {"delivered_kwh": 5.2}
+        }
+        desired = _desired(planner)
+        self.assertFalse(desired["charging"])
+        self.assertEqual(desired["state"], "window_energy_reached")
+
+        planner.window_energy[planner_model.occurrence_key(active)]["delivered_kwh"] = 4.0
+        self.assertTrue(_desired(planner)["charging"])
+
     def test_surplus_waits_outside_the_permitted_window(self) -> None:
         planner = _planner(
             _decision(surplus.STATE_CHARGING_PV, charging=True, current_a=16.0),

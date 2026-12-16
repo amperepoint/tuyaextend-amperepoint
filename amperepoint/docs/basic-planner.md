@@ -25,6 +25,33 @@ coordinator reports the expected state. A missing confirmation fails after 45
 seconds and is retried after five minutes. The last result remains visible on
 the planner sensor and dashboard card.
 
+## Energy limit per interval (0.6.6)
+
+An interval can carry an optional energy limit (`energy_kwh`, 0.1-200 kWh).
+It starts charging as usual and stops once that much energy has been delivered
+since the interval started, or at its end, whichever comes first. Example:
+22:05-05:55 with 20 kWh charges 20 kWh and stops; if 20 kWh cannot be reached
+in time, charging stops at 05:55. Every occurrence counts from zero, so the
+next night charges again. An empty limit keeps the interval unlimited.
+
+- After the limit the planner sensor reports `window_energy_reached` until the
+  occurrence ends. Its `window_energy` attribute holds the limit, the energy
+  delivered so far, whether the meter is readable and, once reached, the next
+  start.
+- Energy comes from the meter of the manual energy override: the lifetime
+  counter when the charger reports one, otherwise the session counter (native
+  LAN: the device session counter). A session counter that restarts with a new
+  session is followed piece by piece. A lifetime counter that drops or reads
+  zero after a power-up, and any step larger than the charger could deliver in
+  the elapsed time, is not counted.
+- Without an energy reading the interval keeps charging until its end and the
+  dashboard says so. Energy before the first valid reading is not counted.
+- The count is stored and survives a Home Assistant restart. Energy delivered
+  during a manual override inside the interval counts as well. Raising the
+  limit resumes charging in the same occurrence; disabling the plan drops the
+  count. Changing the start time of a running interval starts a new count.
+- A reached limit also ends PV-surplus charging in that interval.
+
 ## Manual override
 
 Manual actions take precedence over the weekly plan:

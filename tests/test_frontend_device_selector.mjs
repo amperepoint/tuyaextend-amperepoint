@@ -700,6 +700,75 @@ test("disabled planner does not claim an active weekly plan or next action", () 
   assert.match(instance.plannerOverrideBanner({mode:"pause",reason:"energy_ready"}), /Gotowe do doładowania/);
 });
 
+test("planner window energy limit is optional, validated and sent only when set", () => {
+  const instance = new Card();
+  instance.setConfig({});
+  instance._hass = {language:"pl", states:{}};
+  const base = {id:"w", days:[0], start:"22:05", end:"05:55", current_a:16};
+  const check = (energy) => instance.validatePlannerDraft({enabled:true, windows:[{...base, energy_kwh:energy}]}, 6, 32);
+  for (const empty of [undefined, null, ""]) assert.equal(check(empty).hasErrors, false);
+  assert.equal(check(20).hasErrors, false);
+  for (const invalid of [0.05, 250, Number.NaN]) {
+    assert.deepEqual(check(invalid).rowErrors[0], ["Limit energii musi mieścić się w zakresie 0,1–200 kWh albo zostać pusty (bez limitu)."]);
+  }
+  assert.deepEqual(
+    instance.plannerWindowsPayload([{...base, energy_kwh:null}, {...base, energy_kwh:"20"}, {...base}]),
+    [{...base}, {...base, energy_kwh:20}, {...base}],
+  );
+  assert.equal(instance.plannerFieldValue("energy_kwh", {value:""}), null);
+  assert.equal(instance.plannerFieldValue("energy_kwh", {value:"12,5"}), 12.5);
+  assert.ok(Number.isNaN(instance.plannerFieldValue("energy_kwh", {value:"", validity:{badInput:true}})));
+  assert.equal(instance.plannerFieldValue("current_a", {value:"10"}), 10);
+  assert.equal(instance.plannerFieldValue("start", {value:"22:05"}), "22:05");
+});
+
+test("planner rows show the energy limit field with a no-limit placeholder", () => {
+  const instance = new Card();
+  instance.setConfig({entities:{planner:"sensor.planner"}});
+  instance._hass = {language:"pl", states:{"sensor.planner":{state:"waiting", attributes:{}}}};
+  instance._plannerEditorOpen = true;
+  const attributes = {enabled:true, windows:[
+    {id:"a", days:[0], start:"22:05", end:"05:55", current_a:16, energy_kwh:20},
+    {id:"b", days:[1], start:"10:00", end:"12:00", current_a:10},
+  ]};
+  const html = instance.renderPlannerCard(attributes, 6, 32);
+  assert.match(html, /Limit energii/);
+  assert.match(html, /data-planner-field="energy_kwh" data-render-key="planner-0-energy"[^>]*placeholder="bez limitu" value="20"/);
+  assert.match(html, /data-planner-field="energy_kwh" data-render-key="planner-1-energy"[^>]*value=""/);
+});
+
+test("planner summary explains the window energy limit and what happens next", () => {
+  const instance = new Card();
+  instance.setConfig({});
+  instance._hass = {language:"pl", states:{}};
+  const running = instance.plannerEffectiveNext({
+    enabled:true,
+    next_action:{action:"stop", at:"2026-12-15T05:55:00+01:00"},
+    window_energy:{target_kwh:20, delivered_kwh:12.345, reached:false, meter_available:true},
+  });
+  assert.match(running.text, /^Stop po 20 kWh, najpóźniej /);
+  assert.equal(running.detail, "W tym przedziale dostarczono 12,35 z 20 kWh");
+
+  const noMeter = instance.plannerEffectiveNext({
+    enabled:true,
+    next_action:{action:"stop", at:"2026-12-15T05:55:00+01:00"},
+    window_energy:{target_kwh:20, delivered_kwh:0, reached:false, meter_available:false},
+  });
+  assert.equal(noMeter.detail, "Brak odczytu energii: przedział ładuje do swojego końca");
+
+  const reached = instance.plannerEffectiveNext({
+    enabled:true,
+    next_action:{action:"stop", at:"2026-12-15T05:55:00+01:00"},
+    window_energy:{target_kwh:20, delivered_kwh:20.1, reached:true, meter_available:true, resume_at:"2026-12-15T22:05:00+01:00"},
+  });
+  assert.match(reached.text, /^Limit energii osiągnięty · następny start /);
+  assert.equal(instance.plannerStateLabel("window_energy_reached"), "limit energii osiągnięty");
+
+  const plain = instance.plannerEffectiveNext({enabled:true, next_action:{action:"stop", at:"2026-12-15T05:55:00+01:00"}});
+  assert.match(plain.text, /^Zatrzymaj ładowanie · /);
+  assert.equal(plain.detail, "");
+});
+
 test("disconnect cancels queued rendering and delayed restoration", () => {
   const originalRequest = globalThis.requestAnimationFrame;
   const originalCancel = globalThis.cancelAnimationFrame;

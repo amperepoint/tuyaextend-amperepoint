@@ -48,6 +48,8 @@ verification so the user can repeat first-run setup.
   prepares it and pauses charging. Editing a running target retains progress.
 - Scheduled charging: saved weekdays, minute-accurate intervals and per-window
   current limits; overlapping windows use the existing planner resolution.
+  From 0.6.6 a window may also have an energy limit, counted from the device
+  session counter since the window started (see `basic-planner.md`).
 - Manual timed charging, energy override, pause and return-to-plan are available.
 - Plan, target, overrides and energy progress are restored after HA restart.
 - Main diagnostic tables contain named readings. Other device fields are kept

@@ -1,4 +1,4 @@
-const AP_Q22_DASHBOARD_VERSION = "0.6.5";
+const AP_Q22_DASHBOARD_VERSION = "0.6.6";
 const AP_Q22_INTEGRATION_DOMAIN = "tuyaextend_amperepoint";
 const AP_Q22_HACS_PATH = "/hacs/repository?owner=amperepoint&repository=tuyaextend-amperepoint&category=integration";
 
@@ -84,6 +84,8 @@ const AP_Q22_I18N = {
     plannerStart: "Start",
     plannerEnd: "End",
     plannerCurrent: "Current limit",
+    plannerEnergyLimit: "Energy limit",
+    plannerEnergyNoLimit: "no limit",
     plannerDays: "Weekdays",
     plannerRemove: "Remove",
     plannerNext: "Next action",
@@ -141,6 +143,12 @@ const AP_Q22_I18N = {
     plannerNoDaysError: "Select at least one weekday.",
     plannerSameTimeError: "Start and end time must be different.",
     plannerCurrentError: "Current must be between {min} and {max} A.",
+    plannerEnergyLimitError: "Energy limit must be between 0.1 and 200 kWh, or empty for no limit.",
+    plannerStopWindowEnergy: "Stop after {target} kWh, at the latest {time}",
+    plannerWindowEnergyProgress: "{delivered} of {target} kWh delivered in this interval",
+    plannerWindowEnergyNoMeter: "No energy reading: the interval charges until its end",
+    plannerWindowEnergyResume: "Energy limit reached · next start {time}",
+    plannerWindowEnergyDone: "Energy limit reached · no further start planned",
     plannerSaveFailed: "The plan could not be saved: {error}",
     plannerOverrideFailed: "The manual action failed: {error}",
     plannerDeleted: "Interval removed from the draft.",
@@ -156,6 +164,7 @@ const AP_Q22_I18N = {
     plannerOverrideCharging: "manual charging",
     plannerOverridePaused: "manually paused",
     plannerSourceUnavailable: "Tuya unavailable",
+    plannerWindowEnergyReached: "energy limit reached",
     dayMon: "Mon",
     dayTue: "Tue",
     dayWed: "Wed",
@@ -252,6 +261,8 @@ const AP_Q22_I18N = {
     plannerStart: "Start",
     plannerEnd: "Koniec",
     plannerCurrent: "Limit prądu",
+    plannerEnergyLimit: "Limit energii",
+    plannerEnergyNoLimit: "bez limitu",
     plannerDays: "Dni tygodnia",
     plannerRemove: "Usuń",
     plannerNext: "Następna akcja",
@@ -309,6 +320,12 @@ const AP_Q22_I18N = {
     plannerNoDaysError: "Wybierz co najmniej jeden dzień tygodnia.",
     plannerSameTimeError: "Godzina początku i końca musi być różna.",
     plannerCurrentError: "Prąd musi mieścić się w zakresie {min}–{max} A.",
+    plannerEnergyLimitError: "Limit energii musi mieścić się w zakresie 0,1–200 kWh albo zostać pusty (bez limitu).",
+    plannerStopWindowEnergy: "Stop po {target} kWh, najpóźniej {time}",
+    plannerWindowEnergyProgress: "W tym przedziale dostarczono {delivered} z {target} kWh",
+    plannerWindowEnergyNoMeter: "Brak odczytu energii: przedział ładuje do swojego końca",
+    plannerWindowEnergyResume: "Limit energii osiągnięty · następny start {time}",
+    plannerWindowEnergyDone: "Limit energii osiągnięty · brak kolejnego startu",
     plannerSaveFailed: "Nie udało się zapisać planu: {error}",
     plannerOverrideFailed: "Nie udało się wykonać akcji ręcznej: {error}",
     plannerDeleted: "Przedział usunięto ze szkicu.",
@@ -324,6 +341,7 @@ const AP_Q22_I18N = {
     plannerOverrideCharging: "ładowanie ręczne",
     plannerOverridePaused: "wstrzymany ręcznie",
     plannerSourceUnavailable: "Tuya niedostępna",
+    plannerWindowEnergyReached: "limit energii osiągnięty",
     dayMon: "Pon",
     dayTue: "Wt",
     dayWed: "Śr",
@@ -1564,7 +1582,7 @@ class AmperePointQ22Card extends HTMLElement {
       await this._hass.callService("tuyaextend_amperepoint", "set_planner", {
         config_entry_id: configEntryId,
         enabled: Boolean(this._plannerDraft.enabled),
-        windows: this._plannerDraft.windows,
+        windows: this.plannerWindowsPayload(this._plannerDraft.windows),
       });
       this._plannerDirty = false;
       this._plannerSaved = true;
@@ -1597,6 +1615,36 @@ class AmperePointQ22Card extends HTMLElement {
     }
   }
 
+  plannerWindowsPayload(windows) {
+    // An empty energy limit means "no limit": the key is left out.
+    return windows.map(({ energy_kwh: energy, ...window }) =>
+      this.plannerEnergyIsEmpty(energy) ? window : { ...window, energy_kwh: Number(energy) }
+    );
+  }
+
+  plannerEnergyIsEmpty(value) {
+    return value === null || value === undefined || value === "";
+  }
+
+  plannerFieldValue(field, input) {
+    if (field === "current_a") return Number(input.value);
+    if (field === "energy_kwh") {
+      // A number the browser cannot read arrives as "" with badInput: keep it
+      // invalid instead of silently removing the limit.
+      if (input.validity?.badInput) return Number.NaN;
+      const value = String(input.value ?? "").trim().replace(",", ".");
+      return value === "" ? null : Number(value);
+    }
+    return input.value;
+  }
+
+  plannerKwh(value) {
+    const number = Number(value);
+    return Number.isFinite(number)
+      ? number.toLocaleString(this.locale(), { maximumFractionDigits: 2 })
+      : "-";
+  }
+
   plannerCurrentBounds() {
     const entity = this.stateObj(this.config.entities.currentLimit);
     return {
@@ -1620,6 +1668,12 @@ class AmperePointQ22Card extends HTMLElement {
       const current = Number(window.current_a);
       if (!Number.isFinite(current) || current < minCurrent || current > maxCurrent) {
         errors.push(this.tt("plannerCurrentError", { min: minCurrent, max: maxCurrent }));
+      }
+      if (!this.plannerEnergyIsEmpty(window.energy_kwh)) {
+        const energy = Number(window.energy_kwh);
+        if (!Number.isFinite(energy) || energy < 0.1 || energy > 200) {
+          errors.push(this.t("plannerEnergyLimitError"));
+        }
       }
       if (errors.length) rowErrors[index] = errors;
     });
@@ -1680,6 +1734,7 @@ class AmperePointQ22Card extends HTMLElement {
       override_charging: "plannerOverrideCharging",
       override_paused: "plannerOverridePaused",
       source_unavailable: "plannerSourceUnavailable",
+      window_energy_reached: "plannerWindowEnergyReached",
       pending: "plannerPending",
       failed: "plannerFailed",
       // The planner reports the PV decision while the surplus owns charging.
@@ -1766,10 +1821,36 @@ class AmperePointQ22Card extends HTMLElement {
       };
     }
     const next = attributes.enabled ? attributes.next_action : null;
-    return {
-      label: this.t("plannerWeeklyNext"),
-      text: next ? `${this.plannerNextActionText(next)} · ${this.formatPlannerDate(next.at)}` : this.t("plannerNoNext"),
-    };
+    const windowEnergy = attributes.enabled ? attributes.window_energy : null;
+    if (windowEnergy?.reached) {
+      return {
+        label: this.t("plannerWeeklyNext"),
+        text: windowEnergy.resume_at
+          ? this.tt("plannerWindowEnergyResume", { time: this.formatPlannerDate(windowEnergy.resume_at) })
+          : this.t("plannerWindowEnergyDone"),
+        detail: this.tt("plannerWindowEnergyProgress", {
+          delivered: this.plannerKwh(windowEnergy.delivered_kwh),
+          target: this.plannerKwh(windowEnergy.target_kwh),
+        }),
+      };
+    }
+    let text = next ? `${this.plannerNextActionText(next)} · ${this.formatPlannerDate(next.at)}` : this.t("plannerNoNext");
+    let detail = "";
+    if (windowEnergy) {
+      if (next?.action === "stop") {
+        text = this.tt("plannerStopWindowEnergy", {
+          target: this.plannerKwh(windowEnergy.target_kwh),
+          time: this.formatPlannerDate(next.at),
+        });
+      }
+      detail = windowEnergy.meter_available
+        ? this.tt("plannerWindowEnergyProgress", {
+            delivered: this.plannerKwh(windowEnergy.delivered_kwh),
+            target: this.plannerKwh(windowEnergy.target_kwh),
+          })
+        : this.t("plannerWindowEnergyNoMeter");
+    }
+    return { label: this.t("plannerWeeklyNext"), text, detail };
   }
 
   plannerNextActionText(next) {
@@ -1841,6 +1922,7 @@ class AmperePointQ22Card extends HTMLElement {
             <label class="planner-field"><span>${this.t("plannerStart")}</span><input data-planner-field="start" data-render-key="planner-${index}-start" type="time" step="60" value="${this.escape(window.start)}" /></label>
             <label class="planner-field"><span>${this.t("plannerEnd")}</span><input data-planner-field="end" data-render-key="planner-${index}-end" type="time" step="60" value="${this.escape(window.end)}" /></label>
             <label class="planner-field"><span>${this.t("plannerCurrent")}</span><div class="planner-number"><input data-planner-field="current_a" data-render-key="planner-${index}-current" type="number" min="${minCurrent}" max="${maxCurrent}" step="1" value="${this.escape(window.current_a)}" /><b>A</b></div></label>
+            <label class="planner-field"><span>${this.t("plannerEnergyLimit")}</span><div class="planner-number"><input data-planner-field="energy_kwh" data-render-key="planner-${index}-energy" type="number" min="0.1" max="200" step="0.1" inputmode="decimal" placeholder="${this.escape(this.t("plannerEnergyNoLimit"))}" value="${this.plannerEnergyIsEmpty(window.energy_kwh) ? "" : this.escape(window.energy_kwh)}" /><b>kWh</b></div></label>
             <button class="planner-remove" data-render-key="planner-${index}-remove" type="button" aria-label="${this.t("plannerRemove")}">${this.icon("mdi:trash-can-outline")}<span>${this.t("plannerRemove")}</span></button>
             ${validation.rowErrors[index] ? `<div class="planner-row-error" role="alert">${validation.rowErrors[index].map((error) => `<span>${this.icon("mdi:alert-circle-outline")} ${this.escape(error)}</span>`).join("")}</div>` : ""}
           </div>`
@@ -1857,7 +1939,7 @@ class AmperePointQ22Card extends HTMLElement {
           <div class="planner-actual"><small>${this.t("plannerActual")}</small><span class="planner-state ${this.escape(state)}">${this.plannerStateLabel(state)}</span></div>
         </div>
         <div class="planner-summary">
-          <div>${this.icon("mdi:calendar-arrow-right")}<span><small>${effectiveNext.label}</small><b>${effectiveNext.text}</b></span></div>
+          <div>${this.icon("mdi:calendar-arrow-right")}<span><small>${effectiveNext.label}</small><b>${effectiveNext.text}</b>${effectiveNext.detail ? `<em>${effectiveNext.detail}</em>` : ""}</span></div>
           <div>${this.icon(attributes.control_source === "home_assistant_lan" ? "mdi:lan-connect" : attributes.command_status === "pending" ? "mdi:cloud-sync-outline" : attributes.command_status === "failed" ? "mdi:cloud-alert" : "mdi:cloud-check-outline")}<span><small>${attributes.control_source === "home_assistant_lan" ? (this.lang() === "pl" ? "Komenda LAN" : "LAN command") : this.t("plannerCommand")}</small><b>${this.plannerCommandLabel(attributes.command_status)}</b>${commandDetail ? `<em>${commandDetail}</em>` : ""}</span></div>
         </div>
         <label class="planner-master">
@@ -2558,7 +2640,7 @@ class AmperePointQ22Card extends HTMLElement {
                     <strong>${nativeLocal ? (this.lang() === "pl" ? "Harmonogram Home Assistant" : "Home Assistant schedule") : this.t("scheduleTitle")}</strong>
                     ${
                       nativeLocal
-                        ? `<span>${this.lang() === "pl" ? "Dni tygodnia, godziny i limit prądu ustawisz w planerze poniżej. Plan wykonuje HA przez LAN." : "Set weekdays, times and current limits in the planner below. HA executes the plan over LAN."}</span>`
+                        ? `<span>${this.lang() === "pl" ? "Dni tygodnia, godziny, limit prądu i opcjonalny limit energii ustawisz w planerze poniżej. Plan wykonuje HA przez LAN." : "Set weekdays, times, current limits and optional energy limits in the planner below. HA executes the plan over LAN."}</span>`
                         : hasScheduleWindow
                         ? `<div class="schedule-window">
                             <label><span>${this.t("scheduleStartTime")}</span><input class="schedule-start-time" data-render-key="schedule-start" type="time" step="3600" value="${this.escape(scheduleStartTime)}" /></label>
@@ -2792,7 +2874,7 @@ class AmperePointQ22Card extends HTMLElement {
       row.querySelectorAll("[data-planner-field]").forEach((input) => {
         input.addEventListener("change", () => {
           const field = input.dataset.plannerField;
-          this._plannerDraft.windows[index][field] = field === "current_a" ? Number(input.value) : input.value;
+          this._plannerDraft.windows[index][field] = this.plannerFieldValue(field, input);
           this.markPlannerDirty();
           this.requestRender();
         });
@@ -3429,7 +3511,7 @@ class AmperePointQ22Card extends HTMLElement {
         }
         .planner-window {
           display: grid;
-          grid-template-columns: minmax(300px, 1fr) minmax(110px, .34fr) minmax(110px, .34fr) minmax(110px, .3fr) minmax(96px, auto);
+          grid-template-columns: minmax(300px, 1fr) repeat(4, minmax(104px, .3fr)) minmax(96px, auto);
           align-items: end;
           gap: 10px;
           padding: 12px;
@@ -3943,7 +4025,10 @@ class AmperePointQ22Card extends HTMLElement {
             grid-template-columns: repeat(2, minmax(0, 1fr));
           }
           .planner-window {
-            grid-template-columns: minmax(280px, 1fr) repeat(3, minmax(100px, .35fr)) minmax(96px, auto);
+            grid-template-columns: repeat(4, minmax(96px, 1fr)) minmax(96px, auto);
+          }
+          .planner-days {
+            grid-column: 1 / -1;
           }
         }
         @media (max-width: 680px) {
@@ -4042,7 +4127,10 @@ class AmperePointQ22Card extends HTMLElement {
             grid-template-columns: repeat(2, minmax(0, 1fr));
           }
           .planner-window {
-            grid-template-columns: minmax(280px, 1fr) repeat(3, minmax(100px, .35fr)) minmax(96px, auto);
+            grid-template-columns: repeat(4, minmax(96px, 1fr)) minmax(96px, auto);
+          }
+          .planner-days {
+            grid-column: 1 / -1;
           }
         }
         @container amperepoint-card (max-width: 680px) {
