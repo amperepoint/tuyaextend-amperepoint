@@ -185,9 +185,12 @@ window. It supports multiple weekly intervals with minute precision and a
 separate current limit for every interval. Overlapping and back-to-back
 intervals are merged into one continuous charging block, so charging is not
 interrupted where intervals meet; while intervals overlap, the higher-priority
-interval decides the current limit. Manual controls can charge for 30 or
-60 minutes, add a selected amount of energy, pause until the next interval or
-return to the weekly plan.
+interval decides the current limit. An interval can also have an optional
+energy limit in kWh: charging then stops once that much energy has been
+delivered since the interval started, or at the interval end, whichever comes
+first, and the next occurrence counts from zero again. Manual controls can
+charge for 30 or 60 minutes, add a selected amount of energy, pause until the
+next interval or return to the weekly plan.
 
 Planner commands are applied in a safe sequence (charge-now mode, current
 limit, start/stop) and remain pending until the reported Tuya state confirms

@@ -6,6 +6,7 @@ import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -397,6 +398,176 @@ class PlannerExternalChangeTests(unittest.TestCase):
             1 + planner_module.MAX_COMMAND_RESENDS,
         )
         self.assertEqual(planner.command_status, "pending")
+
+
+class WindowEnergyLimitTests(unittest.TestCase):
+    """A window with an energy limit stops at the limit or at its end."""
+
+    def setUp(self) -> None:
+        # 2026-12-14 is a Monday; the window runs every night 22:05-05:55.
+        self.now = datetime(2026, 12, 14, 22, 5, tzinfo=timezone.utc)
+        patcher = mock.patch.object(planner_module.dt_util, "now", lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _windows(energy_kwh):
+        return planner_module.normalize_windows(
+            [
+                {
+                    "id": "night",
+                    "days": list(range(7)),
+                    "start": "22:05",
+                    "end": "05:55",
+                    "current_a": 16,
+                    "energy_kwh": energy_kwh,
+                }
+            ],
+            min_current=6.0,
+            max_current=32.0,
+        )
+
+    def _planner(self, energy_kwh=20.0):
+        planner = PlannerCommandStatusTests._planner(self)
+        planner.entry = types.SimpleNamespace(entry_id="entry")
+        planner.coordinator.data.update(
+            {"switch_enabled": False, "total_energy_kwh": 1000.0}
+        )
+        planner.config = {"enabled": True, "windows": self._windows(energy_kwh)}
+        return planner
+
+    def _run(self, planner, *, minutes=0, meter=None, switch=None) -> None:
+        self.now += timedelta(minutes=minutes)
+        if meter is not None:
+            planner.coordinator.data["total_energy_kwh"] = meter
+        if switch is not None:
+            planner.coordinator.data["switch_enabled"] = switch
+        asyncio.run(planner.async_evaluate("minute"))
+
+    def _start_charging(self, planner) -> None:
+        self._run(planner)
+        self.assertEqual(planner.coordinator.charging_commands, [True])
+        self._run(planner, switch=True)
+        self.assertEqual(planner.state, "scheduled_charging")
+
+    def test_window_stops_once_its_energy_is_delivered(self) -> None:
+        planner = self._planner()
+        self._start_charging(planner)
+
+        self._run(planner, minutes=60, meter=1011.0)
+        self.assertEqual(planner.state, "scheduled_charging")
+        self.assertEqual(planner.snapshot()["window_energy"]["delivered_kwh"], 11.0)
+
+        self._run(planner, minutes=50, meter=1020.2)
+        self.assertEqual(planner.coordinator.charging_commands, [True, False])
+        self._run(planner, switch=False)
+        self.assertEqual(planner.state, "window_energy_reached")
+        snapshot = planner.snapshot()
+        self.assertTrue(snapshot["window_energy"]["reached"])
+        self.assertEqual(
+            snapshot["window_energy"]["resume_at"], "2026-12-15T22:05:00+00:00"
+        )
+        self.assertEqual(
+            snapshot["effective_next_action"],
+            {
+                "source": "weekly_plan",
+                "action": "start",
+                "at": "2026-12-15T22:05:00+00:00",
+                "after": "window_energy_reached",
+            },
+        )
+
+        self._run(planner, minutes=120)
+        self.assertEqual(planner.coordinator.charging_commands, [True, False])
+        self.assertEqual(planner.state, "window_energy_reached")
+
+        # The occurrence ends; the next night counts from zero again.
+        self.now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
+        self._run(planner)
+        self.assertEqual(planner.state, "waiting")
+        self.assertEqual(planner.window_energy, {})
+        self.now = datetime(2026, 12, 15, 22, 5, tzinfo=timezone.utc)
+        self._run(planner)
+        self.assertEqual(planner.coordinator.charging_commands, [True, False, True])
+        self.assertEqual(planner.snapshot()["window_energy"]["delivered_kwh"], 0.0)
+
+    def test_count_survives_a_home_assistant_restart(self) -> None:
+        planner = self._planner()
+        self._start_charging(planner)
+        self._run(planner, minutes=60, meter=1012.0)
+
+        restored = self._planner()
+        restored._store = planner._store
+        restored.coordinator.data.update(
+            {"switch_enabled": True, "total_energy_kwh": 1015.0}
+        )
+        asyncio.run(restored.async_load())
+        self._run(restored, minutes=20)
+        self.assertEqual(restored.snapshot()["window_energy"]["delivered_kwh"], 15.0)
+        self.assertEqual(restored.state, "scheduled_charging")
+
+        self._run(restored, minutes=30, meter=1020.0)
+        self.assertEqual(restored.coordinator.charging_commands, [False])
+
+    def test_window_without_energy_reading_charges_until_its_end(self) -> None:
+        planner = self._planner()
+        planner.coordinator.data["total_energy_kwh"] = None
+        self._start_charging(planner)
+
+        self._run(planner, minutes=300)
+        self.assertEqual(planner.state, "scheduled_charging")
+        self.assertFalse(planner.snapshot()["window_energy"]["meter_available"])
+
+        self.now = datetime(2026, 12, 15, 5, 55, tzinfo=timezone.utc)
+        self._run(planner)
+        self.assertEqual(planner.coordinator.charging_commands, [True, False])
+
+    def test_raising_the_limit_resumes_charging_in_the_same_window(self) -> None:
+        planner = self._planner(energy_kwh=10.0)
+        self._start_charging(planner)
+        self._run(planner, minutes=40, meter=1010.0)
+        self._run(planner, switch=False)
+        self.assertEqual(planner.state, "window_energy_reached")
+
+        asyncio.run(planner.async_set_config(True, self._windows(15.0)))
+
+        self.assertEqual(planner.coordinator.charging_commands, [True, False, True])
+        self.assertEqual(planner.snapshot()["window_energy"]["delivered_kwh"], 10.0)
+
+    def test_energy_of_a_manual_override_counts_toward_the_window(self) -> None:
+        planner = self._planner()
+        self._start_charging(planner)
+        asyncio.run(planner.async_set_override("charge", duration_minutes=60))
+        self._run(planner, minutes=30, meter=1008.0)
+        asyncio.run(planner.async_set_override("clear"))
+
+        self.assertEqual(planner.snapshot()["window_energy"]["delivered_kwh"], 8.0)
+        self.assertEqual(planner.state, "scheduled_charging")
+
+    def test_disabling_the_plan_drops_the_count(self) -> None:
+        planner = self._planner()
+        self._start_charging(planner)
+        self._run(planner, minutes=30, meter=1005.0)
+
+        asyncio.run(planner.async_set_config(False, self._windows(20.0)))
+
+        self.assertEqual(planner.window_energy, {})
+        self.assertIsNone(planner.snapshot()["window_energy"])
+
+    def test_window_without_a_limit_keeps_the_previous_behaviour(self) -> None:
+        planner = self._planner()
+        planner.config = {
+            "enabled": True,
+            "windows": self._windows(None),
+        }
+        self._start_charging(planner)
+        self._run(planner, minutes=300, meter=1100.0)
+
+        self.assertEqual(planner.state, "scheduled_charging")
+        self.assertEqual(planner.window_energy, {})
+        self.assertIsNone(planner.snapshot()["window_energy"])
+        self.assertNotIn("energy_kwh", planner.config["windows"][0])
+        self.assertEqual(planner._store.data["window_energy"], {})
 
 
 if __name__ == "__main__":

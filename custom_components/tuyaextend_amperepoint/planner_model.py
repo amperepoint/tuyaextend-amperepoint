@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, time, timedelta
 from typing import Any
 
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# Optional energy limit of one window occurrence; no value means no limit.
+MIN_WINDOW_ENERGY_KWH = 0.1
+MAX_WINDOW_ENERGY_KWH = 200.0
+# A meter step above what the charger could deliver in the elapsed time is
+# taken for a glitch (for example a counter that comes back after a power
+# cut) and is not counted: a false "limit reached" would leave the car
+# uncharged, while a missed step only lets the window run to its end.
+ENERGY_STEP_MARGIN = 1.5
+ENERGY_STEP_TOLERANCE_KWH = 1.0
 
 
 class PlannerConfigError(ValueError):
@@ -59,17 +69,41 @@ def normalize_windows(
                 f"Window {index + 1} current must be {min_current:g}..{max_current:g} A"
             )
 
-        windows.append(
-            {
-                "id": str(raw.get("id") or f"window-{index + 1}"),
-                "days": days,
-                "start": start.strftime("%H:%M"),
-                "end": end.strftime("%H:%M"),
-                "current_a": current_a,
-                "priority": int(raw.get("priority", 0)),
-            }
-        )
+        window = {
+            "id": str(raw.get("id") or f"window-{index + 1}"),
+            "days": days,
+            "start": start.strftime("%H:%M"),
+            "end": end.strftime("%H:%M"),
+            "current_a": current_a,
+            "priority": int(raw.get("priority", 0)),
+        }
+        energy_kwh = _window_energy(raw.get("energy_kwh"), index)
+        if energy_kwh is not None:
+            window["energy_kwh"] = energy_kwh
+        windows.append(window)
     return windows
+
+
+def _window_energy(value: Any, index: int) -> float | None:
+    """Return the optional energy limit of a window; empty means no limit."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise PlannerConfigError(f"Window {index + 1} has invalid energy")
+    try:
+        energy = float(value)
+    except (TypeError, ValueError) as err:
+        raise PlannerConfigError(f"Window {index + 1} has invalid energy") from err
+    if (
+        not math.isfinite(energy)
+        or energy < MIN_WINDOW_ENERGY_KWH
+        or energy > MAX_WINDOW_ENERGY_KWH
+    ):
+        raise PlannerConfigError(
+            f"Window {index + 1} energy must be "
+            f"{MIN_WINDOW_ENERGY_KWH:g}..{MAX_WINDOW_ENERGY_KWH:g} kWh"
+        )
+    return round(energy, 3)
 
 
 def _occurrence(
@@ -88,9 +122,10 @@ def _occurrence(
     return start, end
 
 
-def active_window(
+def active_windows(
     windows: list[dict[str, Any]], now: datetime
-) -> dict[str, Any] | None:
+) -> list[dict[str, Any]]:
+    """Return every window occurrence that covers ``now``."""
     active: list[dict[str, Any]] = []
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     for day_offset in (-1, 0):
@@ -101,6 +136,18 @@ def active_window(
             start, end = _occurrence(window, start_day)
             if start <= now < end:
                 active.append({**window, "active_start": start, "active_end": end})
+    return active
+
+
+def occurrence_key(window: dict[str, Any]) -> str:
+    """Identify one occurrence of a window returned by ``active_windows``."""
+    return f"window:{window.get('id', '')}:{window['active_start'].isoformat()}"
+
+
+def active_window(
+    windows: list[dict[str, Any]], now: datetime
+) -> dict[str, Any] | None:
+    active = active_windows(windows, now)
     if not active:
         return None
     # Among overlapping windows the highest priority wins, then the one that
@@ -216,6 +263,93 @@ def planner_transitions(
             )
         previous_current = current
     return [transition for transition in transitions if transition["at"] > now]
+
+
+def upcoming_boundaries(
+    windows: list[dict[str, Any]], now: datetime, *, days_ahead: int = 8
+) -> list[datetime]:
+    """Return the sorted window starts and ends that lie after ``now``."""
+    return sorted(
+        {
+            boundary
+            for start, end, _window in _occurrences(
+                windows, now, days_ahead=days_ahead
+            )
+            for boundary in (start, end)
+            if boundary > now
+        }
+    )
+
+
+def accumulate_energy(
+    budget: dict[str, Any],
+    meter_key: str,
+    reading: Any,
+    now: datetime,
+    *,
+    resets: bool,
+    max_power_kw: float,
+) -> bool:
+    """Add the energy metered since the previous reading to ``budget``.
+
+    ``resets`` marks a session counter, which starts again from zero with a
+    new session; a lifetime counter that drops or reads zero (Q Series after
+    a power-on) is a glitch and counts nothing. The first valid reading, or a
+    reading from another meter, only sets the reference. Returns whether the
+    budget changed and needs saving.
+    """
+    valid = (
+        isinstance(reading, int | float)
+        and not isinstance(reading, bool)
+        and math.isfinite(reading)
+        and (reading >= 0 if resets else reading > 0)
+    )
+    if not valid:
+        if budget.get("meter_available") is False:
+            return False
+        budget["meter_available"] = False
+        return True
+
+    reading = float(reading)
+    changed = budget.get("meter_available") is not True
+    budget["meter_available"] = True
+    last = budget.get("last_meter_kwh")
+    last_at = _parse_datetime(budget.get("last_meter_at"))
+    if last_at is not None and (last_at.tzinfo is None) != (now.tzinfo is None):
+        last_at = None
+    if last is None or last_at is None or budget.get("meter_key") != meter_key:
+        budget.update(
+            meter_key=meter_key,
+            last_meter_kwh=reading,
+            last_meter_at=now.isoformat(),
+        )
+        return True
+    if reading == float(last):
+        return changed
+
+    step = reading - float(last)
+    if step < 0:
+        step = reading if resets else 0.0
+    elapsed_h = max(0.0, (now - last_at).total_seconds() / 3600)
+    plausible = (
+        max(0.0, max_power_kw) * elapsed_h * ENERGY_STEP_MARGIN
+        + ENERGY_STEP_TOLERANCE_KWH
+    )
+    if step > plausible:
+        step = 0.0
+    budget["delivered_kwh"] = round(float(budget.get("delivered_kwh", 0)) + step, 6)
+    budget["last_meter_kwh"] = reading
+    budget["last_meter_at"] = now.isoformat()
+    return True
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
 
 
 def next_transition(
